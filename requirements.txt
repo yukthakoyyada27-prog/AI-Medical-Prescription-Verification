@@ -1,0 +1,507 @@
+import gradio as gr
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+import json
+import re
+from typing import List, Dict, Any
+import warnings
+warnings.filterwarnings('ignore')
+
+class DrugInteractionSystem:
+    def __init__(self):
+        self.model_name = "ibm-granite/granite-3.2-2b-instruct"
+        self.tokenizer = None
+        self.model = None
+        self.load_model()
+        
+        # Drug interaction database (simplified for demo)
+        self.drug_interactions = {
+            "warfarin": ["aspirin", "ibuprofen", "naproxen", "alcohol"],
+            "metformin": ["alcohol", "contrast_dye"],
+            "lisinopril": ["potassium", "spironolactone"],
+            "simvastatin": ["grapefruit", "amiodarone", "clarithromycin"],
+            "digoxin": ["quinidine", "verapamil", "amiodarone"]
+        }
+        
+        # Age-based dosage guidelines
+        self.age_dosage_guidelines = {
+            "children": "Reduced dosage typically required. Consult pediatric guidelines.",
+            "adults": "Standard adult dosage as per prescribing information.",
+            "elderly": "Consider reduced dosage due to decreased metabolism and clearance."
+        }
+    
+    def load_model(self):
+        """Load the IBM Granite model and tokenizer"""
+        try:
+            print("Loading IBM Granite model...")
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name,
+                trust_remote_code=True
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.model_name,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                device_map="auto" if torch.cuda.is_available() else None,
+                trust_remote_code=True
+            )
+            
+            # Set pad token if not present
+            if self.tokenizer.pad_token is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+                
+            print("Model loaded successfully!")
+        except Exception as e:
+            print(f"Error loading model: {e}")
+            raise
+    
+    def generate_response(self, prompt: str, max_tokens: int = 512) -> str:
+        """Generate response using IBM Granite model"""
+        try:
+            # Format the prompt for instruction following
+            formatted_prompt = f"<|system|>\nYou are a medical AI assistant specializing in drug interactions and dosage recommendations. Provide accurate, evidence-based information.\n<|user|>\n{prompt}\n<|assistant|>\n"
+            
+            inputs = self.tokenizer.encode(
+                formatted_prompt, 
+                return_tensors="pt", 
+                truncation=True, 
+                max_length=2048
+            )
+            
+            if torch.cuda.is_available():
+                inputs = inputs.to(self.model.device)
+            
+            with torch.no_grad():
+                outputs = self.model.generate(
+                    inputs,
+                    max_new_tokens=max_tokens,
+                    temperature=0.3,
+                    do_sample=True,
+                    top_p=0.9,
+                    pad_token_id=self.tokenizer.eos_token_id,
+                    eos_token_id=self.tokenizer.eos_token_id
+                )
+            
+            response = self.tokenizer.decode(outputs[0][inputs.shape[1]:], skip_special_tokens=True)
+            return response.strip()
+        
+        except Exception as e:
+            return f"Error generating response: {str(e)}"
+    
+    def detect_drug_interactions(self, drugs: List[str]) -> str:
+        """Detect interactions between provided drugs"""
+        drugs = [drug.lower().strip() for drug in drugs if drug.strip()]
+        
+        if len(drugs) < 2:
+            return "Please enter at least 2 drugs to check for interactions."
+        
+        # Check for known interactions
+        interactions_found = []
+        for i, drug1 in enumerate(drugs):
+            for j, drug2 in enumerate(drugs[i+1:], i+1):
+                if drug1 in self.drug_interactions and drug2 in self.drug_interactions[drug1]:
+                    interactions_found.append((drug1, drug2))
+                elif drug2 in self.drug_interactions and drug1 in self.drug_interactions[drug2]:
+                    interactions_found.append((drug2, drug1))
+        
+        # Generate detailed report using AI
+        if interactions_found:
+            interaction_pairs = ", ".join([f"{pair[0]} and {pair[1]}" for pair in interactions_found])
+            prompt = f"""
+            Analyze the following drug interactions and provide a detailed safety report:
+            
+            Drug combinations with potential interactions: {interaction_pairs}
+            All drugs in the regimen: {', '.join(drugs)}
+            
+            Please provide:
+            1. Detailed description of each interaction
+            2. Severity level (Minor, Moderate, Major)
+            3. Clinical significance and potential adverse effects
+            4. Recommended monitoring or management strategies
+            5. Whether the combination should be avoided entirely
+            
+            Format as a clear, professional medical report.
+            """
+        else:
+            prompt = f"""
+            Analyze the following drug combination for potential interactions:
+            
+            Drugs: {', '.join(drugs)}
+            
+            Based on current medical knowledge, assess:
+            1. Any potential interactions between these medications
+            2. Overall safety profile of this combination
+            3. General precautions or monitoring recommendations
+            4. Any age-specific considerations
+            
+            Provide a comprehensive safety assessment.
+            """
+        
+        return self.generate_response(prompt, max_tokens=600)
+    
+    def get_age_specific_dosage(self, drug: str, age: int, weight: float = None) -> str:
+        """Provide age-specific dosage recommendations"""
+        # Determine age group
+        if age < 18:
+            age_group = "pediatric"
+        elif age >= 65:
+            age_group = "geriatric"
+        else:
+            age_group = "adult"
+        
+        weight_info = f", weight: {weight} kg" if weight else ""
+        
+        prompt = f"""
+        Provide detailed dosage recommendations for the following:
+        
+        Drug: {drug}
+        Patient age: {age} years ({age_group} population{weight_info})
+        
+        Please include:
+        1. Recommended starting dose
+        2. Maximum daily dose
+        3. Frequency of administration
+        4. Route of administration
+        5. Age-specific considerations and adjustments
+        6. Monitoring parameters
+        7. Contraindications for this age group
+        8. Safety warnings specific to {age_group} patients
+        
+        Base recommendations on current clinical guidelines and pharmacokinetic principles.
+        """
+        
+        return self.generate_response(prompt, max_tokens=600)
+    
+    def suggest_alternatives(self, problematic_drugs: str, medical_condition: str = "") -> str:
+        """Suggest alternative medications"""
+        condition_context = f" for treating {medical_condition}" if medical_condition else ""
+        
+        prompt = f"""
+        Suggest safer alternative medications for: {problematic_drugs}{condition_context}
+        
+        Consider the following when recommending alternatives:
+        1. Therapeutic equivalence and efficacy
+        2. Safety profile and reduced interaction potential
+        3. Contraindications and patient factors
+        4. Cost-effectiveness when possible
+        5. Dosing convenience and patient compliance
+        
+        For each alternative medication, provide:
+        - Drug name and class
+        - Mechanism of action
+        - Typical dosing
+        - Advantages over the problematic drug(s)
+        - Any remaining precautions or contraindications
+        - Monitoring requirements
+        
+        Present 3-5 well-justified alternatives with detailed rationale.
+        """
+        
+        return self.generate_response(prompt, max_tokens=700)
+    
+    def extract_drug_info(self, medical_text: str) -> str:
+        """Extract structured drug information from unstructured text"""
+        prompt = f"""
+        Extract and structure the following drug information from this medical text:
+        
+        Text: "{medical_text}"
+        
+        Please extract and organize:
+        1. Drug names (generic and brand names)
+        2. Dosages and strengths
+        3. Frequency of administration
+        4. Route of administration
+        5. Duration of treatment
+        6. Special instructions or warnings
+        
+        Present the extracted information in a structured format with confidence scores (High/Medium/Low) for each extracted element.
+        If information is unclear or missing, indicate this explicitly.
+        
+        Format as a clear, organized summary.
+        """
+        
+        return self.generate_response(prompt, max_tokens=500)
+
+# Initialize the system
+print("Initializing Drug Interaction Detection System...")
+drug_system = DrugInteractionSystem()
+
+def interaction_interface(drugs_input):
+    """Interface for drug interaction detection"""
+    if not drugs_input.strip():
+        return "Please enter drug names separated by commas."
+    
+    drugs = [drug.strip() for drug in drugs_input.split(',')]
+    return drug_system.detect_drug_interactions(drugs)
+
+def dosage_interface(drug, age, weight):
+    """Interface for age-specific dosage recommendations"""
+    if not drug.strip():
+        return "Please enter a drug name."
+    
+    if age <= 0 or age > 120:
+        return "Please enter a valid age between 1 and 120."
+    
+    return drug_system.get_age_specific_dosage(drug, int(age), weight if weight > 0 else None)
+
+def alternatives_interface(drugs, condition):
+    """Interface for alternative medication suggestions"""
+    if not drugs.strip():
+        return "Please enter problematic drug(s)."
+    
+    return drug_system.suggest_alternatives(drugs, condition)
+
+def extraction_interface(medical_text):
+    """Interface for drug information extraction"""
+    if not medical_text.strip():
+        return "Please enter medical text to analyze."
+    
+    return drug_system.extract_drug_info(medical_text)
+
+# Create Gradio interface with multiple tabs
+with gr.Blocks(title="Drug Interaction Detection System", theme=gr.themes.Soft()) as demo:
+    gr.Markdown("""
+    # 🏥 AI-Powered Drug Interaction Detection System
+    
+    **Powered by IBM Granite 3.2-2B Model**
+    
+    This system provides comprehensive drug safety analysis including interaction detection, 
+    dosage recommendations, alternative suggestions, and drug information extraction.
+    
+    ⚠️ **Disclaimer**: This tool is for educational purposes only. Always consult healthcare professionals for medical decisions.
+    """)
+    
+    with gr.Tabs():
+        # Tab 1: Drug Interaction Detection
+        with gr.TabItem("🔍 Drug Interaction Detection"):
+            gr.Markdown("### Enter multiple drugs to check for potential interactions")
+            
+            drugs_input = gr.Textbox(
+                label="Drug Names",
+                placeholder="Enter drugs separated by commas (e.g., warfarin, aspirin, ibuprofen)",
+                lines=2
+            )
+            
+            interaction_btn = gr.Button("Check Interactions", variant="primary")
+            interaction_output = gr.Textbox(
+                label="Interaction Analysis Report",
+                lines=15,
+                max_lines=20
+            )
+            
+            interaction_btn.click(
+                fn=interaction_interface,
+                inputs=[drugs_input],
+                outputs=[interaction_output]
+            )
+        
+        # Tab 2: Age-Specific Dosage
+        with gr.TabItem("👥 Age-Specific Dosage"):
+            gr.Markdown("### Get personalized dosage recommendations based on age")
+            
+            with gr.Row():
+                drug_input = gr.Textbox(
+                    label="Drug Name",
+                    placeholder="e.g., metformin"
+                )
+                age_input = gr.Number(
+                    label="Patient Age",
+                    value=30,
+                    minimum=1,
+                    maximum=120
+                )
+                weight_input = gr.Number(
+                    label="Weight (kg) - Optional",
+                    value=0,
+                    minimum=0
+                )
+            
+            dosage_btn = gr.Button("Get Dosage Recommendations", variant="primary")
+            dosage_output = gr.Textbox(
+                label="Age-Specific Dosage Recommendations",
+                lines=15,
+                max_lines=20
+            )
+            
+            dosage_btn.click(
+                fn=dosage_interface,
+                inputs=[drug_input, age_input, weight_input],
+                outputs=[dosage_output]
+            )
+        
+        # Tab 3: Alternative Medications
+        with gr.TabItem("💊 Alternative Medications"):
+            gr.Markdown("### Find safer alternatives for problematic drugs")
+            
+            problematic_drugs_input = gr.Textbox(
+                label="Problematic Drug(s)",
+                placeholder="e.g., warfarin, high-risk medication"
+            )
+            
+            condition_input = gr.Textbox(
+                label="Medical Condition (Optional)",
+                placeholder="e.g., atrial fibrillation, hypertension"
+            )
+            
+            alternatives_btn = gr.Button("Find Alternatives", variant="primary")
+            alternatives_output = gr.Textbox(
+                label="Alternative Medication Suggestions",
+                lines=15,
+                max_lines=20
+            )
+            
+            alternatives_btn.click(
+                fn=alternatives_interface,
+                inputs=[problematic_drugs_input, condition_input],
+                outputs=[alternatives_output]
+            )
+        
+        # Tab 4: Drug Information Extraction
+        with gr.TabItem("📝 Drug Information Extraction"):
+            gr.Markdown("### Extract structured drug information from medical text")
+            
+            medical_text_input = gr.Textbox(
+                label="Medical Text",
+                placeholder="Enter medical text containing drug information...",
+                lines=5
+            )
+            
+            extract_btn = gr.Button("Extract Drug Information", variant="primary")
+            extraction_output = gr.Textbox(
+                label="Extracted Drug Information",
+                lines=12,
+                max_lines=15
+            )
+            
+            extract_btn.click(
+                fn=extraction_interface,
+                inputs=[medical_text_input],
+                outputs=[extraction_output]
+            )
+        
+        # Tab 5: Comprehensive Analysis
+        with gr.TabItem("🔬 Comprehensive Analysis"):
+            gr.Markdown("### Complete drug safety analysis combining all features")
+            
+            with gr.Row():
+                comp_drugs = gr.Textbox(
+                    label="Drug List",
+                    placeholder="Enter all drugs separated by commas"
+                )
+                comp_age = gr.Number(
+                    label="Patient Age",
+                    value=30,
+                    minimum=1,
+                    maximum=120
+                )
+            
+            comp_condition = gr.Textbox(
+                label="Medical Condition",
+                placeholder="Primary condition being treated"
+            )
+            
+            comp_notes = gr.Textbox(
+                label="Additional Clinical Notes",
+                placeholder="Any additional patient information or concerns",
+                lines=3
+            )
+            
+            comprehensive_btn = gr.Button("Run Comprehensive Analysis", variant="primary")
+            comprehensive_output = gr.Textbox(
+                label="Comprehensive Drug Safety Report",
+                lines=20,
+                max_lines=25
+            )
+            
+            def comprehensive_analysis(drugs, age, condition, notes):
+                if not drugs.strip():
+                    return "Please enter drug names for analysis."
+                
+                # Combine all analyses
+                drugs_list = [d.strip() for d in drugs.split(',')]
+                
+                prompt = f"""
+                Conduct a comprehensive drug safety analysis for the following patient case:
+                
+                Patient Information:
+                - Age: {age} years
+                - Medical Condition: {condition}
+                - Current Medications: {', '.join(drugs_list)}
+                - Additional Notes: {notes}
+                
+                Please provide a complete analysis including:
+                
+                1. DRUG INTERACTION ANALYSIS:
+                   - Identify all potential drug-drug interactions
+                   - Assess interaction severity and clinical significance
+                   - Provide specific management recommendations
+                
+                2. AGE-APPROPRIATE DOSING:
+                   - Review current dosages for age appropriateness
+                   - Highlight any age-related dosing concerns
+                   - Suggest monitoring parameters
+                
+                3. ALTERNATIVE RECOMMENDATIONS:
+                   - If interactions are found, suggest safer alternatives
+                   - Explain rationale for each recommendation
+                   - Consider therapeutic equivalence
+                
+                4. OVERALL RISK ASSESSMENT:
+                   - Summarize overall safety profile
+                   - Priority recommendations for healthcare providers
+                   - Patient education points
+                
+                5. MONITORING PLAN:
+                   - Suggested follow-up schedule
+                   - Key laboratory values to monitor
+                   - Warning signs to watch for
+                
+                Format as a structured clinical report suitable for healthcare providers.
+                """
+                
+                return drug_system.generate_response(prompt, max_tokens=800)
+            
+            comprehensive_btn.click(
+                fn=comprehensive_analysis,
+                inputs=[comp_drugs, comp_age, comp_condition, comp_notes],
+                outputs=[comprehensive_output]
+            )
+    
+    # Example section
+    gr.Markdown("""
+    ## 📚 Example Use Cases
+    
+    **Drug Interaction Detection:**
+    - Input: `warfarin, aspirin, ibuprofen`
+    - The system will identify bleeding risks and provide management recommendations
+    
+    **Age-Specific Dosage:**
+    - Drug: `metformin`, Age: `75`
+    - Provides geriatric-specific dosing with kidney function considerations
+    
+    **Alternative Medications:**
+    - Problematic drugs: `warfarin`
+    - Condition: `atrial fibrillation`
+    - Suggests newer anticoagulants with fewer interactions
+    
+    **Information Extraction:**
+    - Input: "Patient prescribed lisinopril 10mg twice daily and metformin 500mg with meals"
+    - Extracts structured medication data with confidence scores
+    """)
+    
+    gr.Markdown("""
+    ---
+    **⚠️ Important Medical Disclaimer:**
+    This AI system is designed for educational and research purposes only. All drug interaction analyses, 
+    dosage recommendations, and alternative suggestions should be verified by qualified healthcare professionals. 
+    Never use this tool as a substitute for professional medical advice, diagnosis, or treatment.
+    """)
+
+# Launch the interface
+if __name__ == "__main__":
+    print("Starting Drug Interaction Detection System...")
+    demo.launch(
+        share=True,
+        debug=True,
+        server_name="0.0.0.0",
+        server_port=7860
+    )
